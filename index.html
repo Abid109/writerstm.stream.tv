@@ -1294,7 +1294,7 @@ body.tv-hide-cursor *,
       <span class="tv-key-hint"><span class="tv-key-badge">N / P</span> Next / Prev Ep</span>
       <span class="tv-key-hint"><span class="tv-key-badge">S</span> Season</span>
       <span class="tv-key-hint"><span class="tv-key-badge">C</span> Hide Cursor</span>
-      <span class="tv-key-hint"><span class="tv-key-badge">0-9</span> Servers (0=AniKoto)</span>
+      <span class="tv-key-hint"><span class="tv-key-badge">0-9</span> Servers</span>
       <span class="tv-key-hint"><span class="tv-key-badge">BACK / ESC</span> Return</span>
     </div>
 
@@ -1485,8 +1485,32 @@ body.tv-hide-cursor *,
   state.watchlist = getStorage(WATCHLIST_STORAGE_KEY, []);
   state.history = getStorage(HISTORY_STORAGE_KEY, []);
   state.currentServer = getStorage(SERVER_STORAGE_KEY, "vidlink");
+  // Corrupted / old storage must never crash the app on startup
+  if (Object.prototype.toString.call(state.watchlist) !== "[object Array]") state.watchlist = [];
+  if (Object.prototype.toString.call(state.history) !== "[object Array]") state.history = [];
+
+  // Keep long text short so low-memory TVs and localStorage stay light
+  function clip(str, max) {
+    if (!str) return "";
+    if (Object.prototype.toString.call(str) === "[object Array]") str = str.join(" ");
+    str = String(str);
+    return str.length > max ? str.slice(0, max) + "..." : str;
+  }
+
+  // Never let one stray script error freeze the TV UI
+  var lastErrToast = 0;
+  window.onerror = function () {
+    var now = new Date().getTime();
+    if (now - lastErrToast > 5000) {
+      lastErrToast = now;
+      try { showToast("Something went wrong - please try again"); } catch (e) {}
+    }
+    return true;
+  };
 
   // --- Reliable XHR Helper (Replaces Fetch/Async) ---
+  // Returns the XHR so callers can abort stale requests; has a timeout so a
+  // dead connection never leaves the TV stuck on the loading spinner.
   function ajaxGet(url, successCallback, errorCallback) {
     var xhr;
     if (window.XMLHttpRequest) {
@@ -1501,33 +1525,44 @@ body.tv-hide-cursor *,
 
     if (!xhr) {
       if (errorCallback) errorCallback(new Error("XHR not available"));
-      return;
+      return null;
     }
 
-    xhr.open("GET", url, true);
-    xhr.onreadystatechange = function () {
-      if (xhr.readyState === 4) {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          var data = null;
-          try {
-            data = JSON.parse(xhr.responseText);
-          } catch (err) {
-            data = xhr.responseText;
-          }
-          if (successCallback) successCallback(data);
-        } else {
-          if (errorCallback) errorCallback(new Error("HTTP " + xhr.status));
-        }
-      }
-    };
-    xhr.onerror = function () {
-      if (errorCallback) errorCallback(new Error("Network Error"));
-    };
-    try {
-      xhr.send();
-    } catch (err) {
+    var finished = false;
+    function fail(err) {
+      if (finished) return;
+      finished = true;
       if (errorCallback) errorCallback(err);
     }
+
+    try {
+      xhr.open("GET", url, true);
+      try { xhr.timeout = 15000; } catch (te) {}
+      xhr.ontimeout = function () { fail(new Error("Timeout")); };
+      xhr.onreadystatechange = function () {
+        if (xhr.readyState === 4 && !finished) {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            finished = true;
+            var data = null;
+            try {
+              data = JSON.parse(xhr.responseText);
+            } catch (err) {
+              data = xhr.responseText;
+            }
+            try {
+              if (successCallback) successCallback(data);
+            } catch (cbErr) {}
+          } else {
+            fail(new Error("HTTP " + xhr.status));
+          }
+        }
+      };
+      xhr.onerror = function () { fail(new Error("Network Error")); };
+      xhr.send();
+    } catch (err) {
+      fail(err);
+    }
+    return xhr;
   }
 
   // Toast Notification
@@ -1597,7 +1632,16 @@ body.tv-hide-cursor *,
   };
 
   // --- Fetch Media Function ---
+  var reqSeq = 0;
+  var activeXhr = null;
+
   function fetchMedia(callback) {
+    var myReq = ++reqSeq;
+    if (activeXhr) {
+      try { activeXhr.abort(); } catch (abortErr) {}
+      activeXhr = null;
+    }
+    state.loadFailed = false;
     state.isLoading = true;
     renderGrid();
 
@@ -1646,7 +1690,9 @@ body.tv-hide-cursor *,
       var archUrl = "https://archive.org/advancedsearch.php?q=" + encodeURIComponent(qStr) +
         "&fl[]=identifier&fl[]=title&fl[]=year&fl[]=description&rows=12&page=" + page + "&output=json";
 
-      ajaxGet(archUrl, function (res) {
+      activeXhr = ajaxGet(archUrl, function (res) {
+
+        if (myReq !== reqSeq) return;
         var docs = (res && res.response && res.response.docs) ? res.response.docs : [];
         var numFound = (res && res.response && res.response.numFound) ? res.response.numFound : 0;
         state.totalPages = Math.min(Math.ceil(numFound / 12) || 1, 100);
@@ -1656,10 +1702,10 @@ body.tv-hide-cursor *,
           state.items.push({
             id: item.identifier,
             type: "archive",
-            title: item.title || "Untitled Archive Film",
+            title: clip(item.title, 120) || "Untitled Archive Film",
             poster: "https://archive.org/services/img/" + item.identifier,
             backdrop: "",
-            overview: item.description || "Public domain historical cinema preserved by the Internet Archive.",
+            overview: clip(item.description, 400) || "Public domain historical cinema preserved by the Internet Archive.",
             year: item.year ? String(item.year) : "Classic",
             rating: "N/A"
           });
@@ -1671,9 +1717,11 @@ body.tv-hide-cursor *,
         renderSpotlight();
         renderGrid();
         if (callback) callback();
-      }, function (err) {
+      }, function () {
+        if (myReq !== reqSeq) return;
         state.isLoading = false;
         state.items = [];
+        state.loadFailed = true;
         renderGrid();
         if (callback) callback();
       });
@@ -1692,7 +1740,9 @@ body.tv-hide-cursor *,
           "&with_genres=" + animeGenre + "&with_original_language=ja&sort_by=" + sortAnime + "&page=" + page;
       }
 
-      ajaxGet(animeUrl, function (res) {
+      activeXhr = ajaxGet(animeUrl, function (res) {
+
+        if (myReq !== reqSeq) return;
         var rawResults = (res && res.results) ? res.results : [];
         var results = rawResults.slice(0, 12);
         state.totalPages = Math.min((res && res.total_pages) ? res.total_pages : 1, 500);
@@ -1720,8 +1770,12 @@ body.tv-hide-cursor *,
         renderGrid();
         if (callback) callback();
       }, function () {
+        if (myReq !== reqSeq) return;
         state.isLoading = false;
+        state.items = [];
+        state.loadFailed = true;
         renderGrid();
+        if (callback) callback();
       });
       return;
     }
@@ -1736,7 +1790,9 @@ body.tv-hide-cursor *,
         homeUrl = "https://api.themoviedb.org/3/trending/all/" + timeWindow + "?api_key=" + TMDB_KEY + "&page=" + page;
       }
 
-      ajaxGet(homeUrl, function (res) {
+      activeXhr = ajaxGet(homeUrl, function (res) {
+
+        if (myReq !== reqSeq) return;
         var rawResults = (res && res.results) ? res.results : [];
         var results = rawResults.slice(0, 12);
         state.totalPages = Math.min((res && res.total_pages) ? res.total_pages : 1, 500);
@@ -1768,8 +1824,12 @@ body.tv-hide-cursor *,
         renderGrid();
         if (callback) callback();
       }, function () {
+        if (myReq !== reqSeq) return;
         state.isLoading = false;
+        state.items = [];
+        state.loadFailed = true;
         renderGrid();
+        if (callback) callback();
       });
       return;
     }
@@ -1786,7 +1846,9 @@ body.tv-hide-cursor *,
       if (genre) endpoint += "&with_genres=" + genre;
     }
 
-    ajaxGet(endpoint, function (res) {
+    activeXhr = ajaxGet(endpoint, function (res) {
+
+      if (myReq !== reqSeq) return;
       var rawResults = (res && res.results) ? res.results : [];
       var results = rawResults.slice(0, 12);
       state.totalPages = Math.min((res && res.total_pages) ? res.total_pages : 1, 500);
@@ -1814,13 +1876,17 @@ body.tv-hide-cursor *,
       renderGrid();
       if (callback) callback();
     }, function () {
+      if (myReq !== reqSeq) return;
       state.isLoading = false;
+      state.items = [];
+      state.loadFailed = true;
       renderGrid();
+      if (callback) callback();
     });
   }
 
   // --- Rendering UI with Pure DOM & Safe HTML Strings ---
-  function renderTabs() {
+  function renderTabsImpl() {
     var tabs = [
       { id: "home", label: "Home" },
       { id: "movie", label: "Movies" },
@@ -1841,7 +1907,7 @@ body.tv-hide-cursor *,
     if (container) container.innerHTML = html;
   }
 
-  function renderFilters() {
+  function renderFiltersImpl() {
     var bar = document.getElementById("tv-filter-bar");
     if (!bar) return;
     if (state.currentTab === "watchlist") {
@@ -1880,7 +1946,7 @@ body.tv-hide-cursor *,
     bar.innerHTML = html;
   }
 
-  function renderSpotlight() {
+  function renderSpotlightImpl() {
     var container = document.getElementById("tv-spotlight");
     if (!container) return;
     var item = state.spotlightItem;
@@ -1913,7 +1979,7 @@ body.tv-hide-cursor *,
     container.innerHTML = html;
   }
 
-  function renderGrid() {
+  function renderGridImpl() {
     var container = document.getElementById("tv-grid");
     if (!container) return;
 
@@ -1928,7 +1994,9 @@ body.tv-hide-cursor *,
     if (!state.items || state.items.length === 0) {
       var msg = state.currentTab === "watchlist" ?
         "Your Watchlist is currently empty. Bookmark movies or TV shows to watch them here anytime." :
-        "No media streams found matching your request. Try another category or search.";
+        (state.loadFailed ?
+          "Could not load. Check the internet connection, then pick a tab or press OK to retry." :
+          "No media streams found matching your request. Try another category or search.");
       container.innerHTML = '<div class="tv-state-panel">' +
         '<p style="font-size:20px; font-weight:bold; color:#ffffff; margin-bottom:8px;">No Items Found</p>' +
         '<p style="font-size:14px; color:#888899;">' + msg + '</p>' +
@@ -1964,7 +2032,7 @@ body.tv-hide-cursor *,
     renderPagination();
   }
 
-  function renderPagination() {
+  function renderPaginationImpl() {
     var pag = document.getElementById("tv-pagination");
     if (!pag) return;
     if (state.currentTab === "watchlist" || state.totalPages <= 1 || state.items.length === 0) {
@@ -1979,7 +2047,7 @@ body.tv-hide-cursor *,
       (state.currentPage >= state.totalPages ? ' disabled style="opacity:0.4;"' : '') + '>NEXT PAGE &#9654;</button>';
   }
 
-  function renderContinueWatching() {
+  function renderContinueWatchingImpl() {
     var container = document.getElementById("tv-history-section");
     if (!container) return;
     if (!state.history || state.history.length === 0 || state.currentTab === "watchlist") {
@@ -1999,7 +2067,7 @@ body.tv-hide-cursor *,
       var epText = (h.type === "tv" || h.type === "anime") ? ("S" + (h.resumeSeason || 1) + " E" + (h.resumeEpisode || 1)) : "Movie";
       html += '<div class="tv-card" style="width:160px; display:inline-block; margin-right:12px;" tabindex="0" data-nav="history-card" data-id="' + h.id + '">' +
         '<div class="tv-poster-wrap">' +
-          '<img class="tv-poster-img" src="' + (h.poster || "") + '" alt="' + escapeHtml(h.title) + '">' +
+          (h.poster ? '<img class="tv-poster-img" src="' + h.poster + '" alt="' + escapeHtml(h.title) + '" onerror="this.style.display=\'none\';">' : '') +
           '<span class="tv-card-badge-type" style="background-color:#e50914;">' + epText + '</span>' +
         '</div>' +
         '<div class="tv-card-info">' +
@@ -2010,6 +2078,17 @@ body.tv-hide-cursor *,
     html += '</div>';
     container.innerHTML = html;
   }
+
+
+  // Focus-preserving wrappers: a re-render never drops the remote's focus
+  function renderTabs() { renderWithFocus(renderTabsImpl); }
+  function renderFilters() { renderWithFocus(renderFiltersImpl); }
+  function renderSpotlight() { renderWithFocus(renderSpotlightImpl); }
+  function renderGrid() { renderWithFocus(renderGridImpl); }
+  function renderPagination() { renderWithFocus(renderPaginationImpl); }
+  function renderContinueWatching() { renderWithFocus(renderContinueWatchingImpl); }
+  function renderSeasonsSection() { renderWithFocus(renderSeasonsSectionImpl); }
+  function renderEpisodesGrid() { renderWithFocus(renderEpisodesGridImpl); }
 
   // --- SVG Poster Fallback for Old Screens & Offline Assets ---
   function getSvgPoster(title, type, year) {
@@ -2097,61 +2176,35 @@ body.tv-hide-cursor *,
   }
 
   // --- TV Video Player & Streaming Manager ---
-  function getStreamUrl(server, id, type, season, episode) {
-    var isMovie = (type === "movie");
-    var s = season || 1;
-    var ep = episode || 1;
+  // Link slots for each server. They are intentionally EMPTY: no third-party
+  // streaming links ship with the app. Put a source you are licensed to use into a
+  // slot and that server button will play it. Placeholders: {id} {s} {e}
+  var STREAM_LINKS = {
+    vidlink:   { movie: "", tv: "" },
+    vidsrc_to: { movie: "", tv: "" },
+    embedsu:   { movie: "", tv: "" },
+    autoembed: { movie: "", tv: "" },
+    vidsrc_me: { movie: "", tv: "" },
+    vidbinge:  { movie: "", tv: "" },
+    smashy:    { movie: "", tv: "" },
+    "2embed":  { movie: "", tv: "" },
+    movieapi:  { movie: "", tv: "" },
+    anikoto:   { movie: "", tv: "" }
+  };
 
-    switch (server) {
-      case "vidlink":
-        return isMovie ?
-          "https://vidlink.pro/movie/" + id + "?autoplay=true&sub.lang=en&sub.default=true" :
-          "https://vidlink.pro/tv/" + id + "/" + s + "/" + ep + "?autoplay=true&sub.lang=en&sub.default=true";
-      case "embedsu":
-        return isMovie ?
-          "https://embed.su/embed/movie/" + id + "?autoplay=1" :
-          "https://embed.su/embed/tv/" + id + "/" + s + "/" + ep + "?autoplay=1";
-      case "vidsrc_to":
-        return isMovie ?
-          "https://vidsrc.to/embed/movie/" + id + "?autoplay=1" :
-          "https://vidsrc.to/embed/tv/" + id + "/" + s + "/" + ep + "?autoplay=1";
-      case "autoembed":
-        return isMovie ?
-          "https://player.autoembed.cc/embed/movie/" + id + "?autoplay=1" :
-          "https://player.autoembed.cc/embed/tv/" + id + "/" + s + "/" + ep + "?autoplay=1";
-      case "vidsrc_me":
-        return isMovie ?
-          "https://vidsrc.me/embed/movie?tmdb=" + id + "&autoplay=1" :
-          "https://vidsrc.me/embed/tv?tmdb=" + id + "&season=" + s + "&episode=" + ep + "&autoplay=1";
-      case "vidbinge":
-        return isMovie ?
-          "https://vidbinge.com/embed/movie/" + id + "?autoplay=1" :
-          "https://vidbinge.com/embed/tv/" + id + "/" + s + "/" + ep + "?autoplay=1";
-      case "smashy":
-        return isMovie ?
-          "https://player.smashy.stream/movie/" + id + "?autoplay=1" :
-          "https://player.smashy.stream/tv/" + id + "?s=" + s + "&e=" + ep + "&autoplay=1";
-      case "2embed":
-        return isMovie ?
-          "https://www.2embed.cc/embed/" + id + "?autoplay=1" :
-          "https://www.2embed.cc/embedtv/" + id + "&s=" + s + "&e=" + ep + "&autoplay=1";
-      case "movieapi":
-        return isMovie ?
-          "https://movieapi.stream/movie/" + id + "?autoplay=1" :
-          "https://movieapi.stream/tv/" + id + "-" + s + "-" + ep + "?autoplay=1";
-      case "anikoto":
-        // AniKoto Anime & TV dedicated high-speed player (vidsrc.in) with sub & dub
-        return isMovie ?
-          "https://vidsrc.in/embed/movie/" + id :
-          "https://vidsrc.in/embed/tv/" + id + "/" + s + "/" + ep;
-      default:
-        return isMovie ?
-          "https://vidlink.pro/movie/" + id + "?autoplay=true" :
-          "https://vidlink.pro/tv/" + id + "/" + s + "/" + ep + "?autoplay=true";
-    }
+  function getStreamUrl(server, id, type, season, episode) {
+    var slot = STREAM_LINKS[server];
+    if (!slot) return "";
+    var tpl = (type === "movie") ? slot.movie : slot.tv;
+    if (!tpl) return "";
+    return tpl
+      .replace(/\{id\}/g, encodeURIComponent(id))
+      .replace(/\{s\}/g, season || 1)
+      .replace(/\{e\}/g, episode || 1);
   }
 
   function openPlayer(item, season, episode) {
+    if (!state.currentPlaying) rememberReturnFocus();
     state.currentPlaying = item;
     state.currentSeason = season || item.resumeSeason || 1;
     state.currentEpisode = episode || item.resumeEpisode || 1;
@@ -2247,7 +2300,18 @@ body.tv-hide-cursor *,
     var stage = document.getElementById("tv-player-stage");
     if (!stage) return;
     var streamUrl = getStreamUrl(state.currentServer, item.id, item.type, state.currentSeason, state.currentEpisode);
-    
+
+    // No link configured for this server: show a clear message instead of a blank player
+    if (!streamUrl) {
+      stage.innerHTML = '<div class="tv-state-panel">' +
+        '<p style="font-size:20px; font-weight:bold; color:#ffffff; margin-bottom:10px;">No stream link set for this server</p>' +
+        '<p style="font-size:14px; color:#a0a0b8; margin-bottom:16px;">This app ships without third-party streaming links. Public Domain titles play from the Internet Archive.</p>' +
+        '<button type="button" class="tv-btn tv-btn-primary" tabindex="0" id="btn-find-archive">&#9658; FIND IN PUBLIC DOMAIN</button>' +
+        '</div>';
+      renderExternalBar("");
+      return;
+    }
+
     // Inject self-destructing loader + video stream iframe
     var serverName = (state.currentServer === "anikoto") ? "AniKoto Server 10" : "Video stream";
     stage.innerHTML = 
@@ -2328,7 +2392,14 @@ body.tv-hide-cursor *,
       if (videoFile) {
         var directUrl = "https://archive.org/download/" + identifier + "/" + encodeURIComponent(videoFile);
         state.archiveDirectUrl = directUrl;
-        stage.innerHTML = '<video class="tv-player-video" id="tv-native-video" controls autoplay src="' + directUrl + '"></video>';
+        stage.innerHTML = '<video class="tv-player-video" id="tv-native-video" controls autoplay preload="metadata" src="' + directUrl + '"></video>';
+        var nativeVideo = document.getElementById("tv-native-video");
+        if (nativeVideo) {
+          nativeVideo.onerror = function () {
+            if (!state.currentPlaying) return;
+            stage.innerHTML = '<div class="tv-state-panel"><p style="color:#e50914;">This video format cannot play on this device. Try another title.</p></div>';
+          };
+        }
         renderExternalBar(directUrl);
       } else {
         stage.innerHTML = '<div class="tv-state-panel"><p style="color:#e50914;">Video stream not found in archive metadata.</p></div>';
@@ -2363,8 +2434,9 @@ body.tv-hide-cursor *,
     if (!bar) return;
     var vlcIntent = "intent:" + url + "#Intent;package=org.videolan.vlc;type=video/*;end";
     var extraLink = "";
-    if (state.currentServer === "anikoto") {
-      extraLink = '<a class="tv-ext-link" tabindex="0" href="https://anikototv.to" target="_blank">&#10022; AniKoto Official</a>';
+    if (!url) {
+      bar.innerHTML = "";
+      return;
     }
     bar.innerHTML = '<span class="tv-server-label">External Play:</span>' +
       '<a class="tv-ext-link" tabindex="0" href="' + vlcIntent + '" target="_blank">&#9658; Launch VLC / MX Player</a>' +
@@ -2429,7 +2501,7 @@ body.tv-hide-cursor *,
     });
   }
 
-  function renderSeasonsSection() {
+  function renderSeasonsSectionImpl() {
     var epSec = document.getElementById("tv-player-episodes");
     if (!epSec) return;
 
@@ -2607,7 +2679,7 @@ body.tv-hide-cursor *,
     });
   }
 
-  function renderEpisodesGrid() {
+  function renderEpisodesGridImpl() {
     var grid = document.getElementById("tv-episodes-grid");
     if (!grid) return;
 
@@ -2673,7 +2745,7 @@ body.tv-hide-cursor *,
     var activeEp = grid.querySelector(".tv-ep-card.active");
     if (activeEp && typeof activeEp.scrollIntoView === "function") {
       try {
-        activeEp.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        if (activeEp.scrollIntoViewIfNeeded) { activeEp.scrollIntoViewIfNeeded(false); } else { activeEp.scrollIntoView(false); }
       } catch (e) {}
     }
   }
@@ -2736,10 +2808,12 @@ body.tv-hide-cursor *,
       stage.innerHTML = "";
     }
     state.currentPlaying = null;
+    restoreReturnFocus();
   }
 
   // --- Details Modal ---
   function openInfoModal(item) {
+    if (!state.infoItem) rememberReturnFocus();
     state.infoItem = item;
     var modal = document.getElementById("tv-info-modal");
     if (!modal) return;
@@ -2811,7 +2885,7 @@ body.tv-hide-cursor *,
         setTimeout(function () {
           var epSec = document.getElementById("tv-player-episodes");
           if (epSec) {
-            epSec.scrollIntoView({ behavior: "smooth", block: "start" });
+            epSec.scrollIntoView(true);
             var targetCard = epSec.querySelector(".tv-ep-card.active") || epSec.querySelector(".tv-ep-card") || epSec.querySelector(".tv-season-btn.active");
             if (targetCard) focusElement(targetCard);
           }
@@ -2824,6 +2898,8 @@ body.tv-hide-cursor *,
       bmBtn.onclick = function () {
         toggleWatchlist(item);
         openInfoModal(item);
+        var bmAgain = document.getElementById("btn-info-bookmark");
+        if (bmAgain) focusElement(bmAgain);
       };
     }
   }
@@ -2832,356 +2908,312 @@ body.tv-hide-cursor *,
     var modal = document.getElementById("tv-info-modal");
     if (modal) modal.className = "tv-modal-backdrop";
     state.infoItem = null;
+    restoreReturnFocus();
   }
 
-  // --- TV Remote Spatial Navigation (D-Pad) Controller (Zero-Reflow Fast Engine) ---
+  // --- TV Remote Spatial Navigation (D-Pad) ---
+  // Geometry based: each key press moves to the nearest visible control in that
+  // direction, so it works for any layout (grids, wrapped rows, modals) without
+  // hand-written row/column rules. Focus is also restored after every re-render.
   var currentFocusedElem = null;
+  var lastFocusSig = "";
+  var lastFocusPoint = null;   // centre of the last focused control
+  var navAnchorX = null;       // keeps the column while moving up/down repeatedly
+  var navLastTarget = null;
+  var lastNavTime = 0;
+  var returnFocusEl = null;    // where focus goes back to when a modal closes
+  var returnFocusSig = "";
+  var FOCUS_SELECTOR = "button, a[href], input, select, [tabindex='0']";
+  var SIG_ATTRS = ["id", "data-nav", "data-tab", "data-cat", "data-genre", "data-index",
+    "data-id", "data-season", "data-ep-num", "data-range", "data-server", "data-quick"];
 
-  function getGridColumnCount() {
-    var w = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 1280);
-    if (w <= 480) return 2;
-    if (w <= 650) return 3;
-    if (w <= 900) return 4;
-    if (w <= 1200) return 5;
-    return 6;
+  function isFocusable(n) {
+    if (!n || n.disabled) return false;
+    if (n.getAttribute && n.getAttribute("tabindex") === "-1") return false;
+    return n.offsetWidth > 0 || n.offsetHeight > 0;
   }
 
-  function getVisibleElements(selector, root) {
-    var parent = root || document;
-    var nodes = parent.querySelectorAll(selector);
+  function inDocument(n) {
+    return !!(n && n.parentNode && document.body && document.body.contains(n));
+  }
+
+  function getFocusScope() {
+    return document.querySelector(".tv-modal-backdrop.open") || document.body;
+  }
+
+  function getFocusables(scope) {
+    var nodes = (scope || getFocusScope()).querySelectorAll(FOCUS_SELECTOR);
     var list = [];
     for (var i = 0; i < nodes.length; i++) {
-      var n = nodes[i];
-      if ((n.offsetWidth > 0 || n.offsetHeight > 0) && !n.disabled && n.getAttribute("tabindex") !== "-1") {
-        list.push(n);
-      }
+      if (isFocusable(nodes[i])) list.push(nodes[i]);
     }
     return list;
   }
 
-  function findNextInArray(arr, current, direction) {
-    if (!arr || !arr.length) return null;
-    var idx = arr.indexOf(current);
-    if (idx === -1) return arr[0];
-    if (direction === "right" || direction === "down") {
-      return idx < arr.length - 1 ? arr[idx + 1] : arr[idx];
-    } else {
-      return idx > 0 ? arr[idx - 1] : arr[idx];
+  // The control that currently has focus (null if it was removed or is hidden)
+  function getCurrentFocus() {
+    var scope = getFocusScope();
+    var ae = document.activeElement;
+    if (ae && ae !== document.body && inDocument(ae) && isFocusable(ae) && scope.contains(ae)) return ae;
+    if (inDocument(currentFocusedElem) && isFocusable(currentFocusedElem) && scope.contains(currentFocusedElem)) {
+      return currentFocusedElem;
     }
+    return null;
+  }
+
+  function focusSignature(el, loose) {
+    if (!el || !el.getAttribute) return "";
+    var parts = [el.tagName];
+    for (var i = 0; i < SIG_ATTRS.length; i++) {
+      if (loose && SIG_ATTRS[i] === "data-id") continue;
+      var v = el.getAttribute(SIG_ATTRS[i]);
+      if (v !== null && v !== "") parts.push(SIG_ATTRS[i] + "=" + v);
+    }
+    return parts.join("|");
+  }
+
+  function rectOf(el) {
+    var r = el.getBoundingClientRect();
+    var w = r.width || (r.right - r.left);
+    var h = r.height || (r.bottom - r.top);
+    return { left: r.left, right: r.left + w, top: r.top, bottom: r.top + h, w: w, h: h, cx: r.left + w / 2, cy: r.top + h / 2 };
+  }
+
+  function rememberFocus(el) {
+    lastFocusSig = focusSignature(el, false);
+    try {
+      var r = rectOf(el);
+      lastFocusPoint = { x: r.cx, y: r.cy };
+    } catch (e) {}
+  }
+
+  // Pick the best control in a direction.
+  //  - left/right: same row (vertical overlap), nearest centre
+  //  - up/down:    nearest row first, then nearest to the remembered column
+  function pickNext(cur, list, dir, ax, c) {
+    var vertical = (dir === "up" || dir === "down");
+    var cands = [];
+    var i, el, r;
+    for (i = 0; i < list.length; i++) {
+      el = list[i];
+      if (el === cur || cur.contains(el) || el.contains(cur)) continue;
+      r = rectOf(el);
+      if (r.w < 1 && r.h < 1) continue;
+
+      if (vertical) {
+        if (dir === "down") {
+          if (r.cy <= c.cy + 2 || r.top <= c.top + 2) continue;
+          r.rowKey = r.top;
+        } else {
+          if (r.cy >= c.cy - 2 || r.bottom >= c.bottom - 2) continue;
+          r.rowKey = -r.bottom;
+        }
+      } else {
+        if (dir === "right" && r.cx <= c.cx + 2) continue;
+        if (dir === "left" && r.cx >= c.cx - 2) continue;
+        var overlap = Math.min(c.bottom, r.bottom) - Math.max(c.top, r.top);
+        if (overlap < Math.min(c.h, r.h) * 0.35) continue;
+        r.score = Math.abs(r.cx - c.cx) + Math.abs(r.cy - c.cy) * 0.5;
+      }
+      r.el = el;
+      cands.push(r);
+    }
+    if (!cands.length) return null;
+
+    var best = null;
+    if (vertical) {
+      var minRow = cands[0].rowKey;
+      for (i = 1; i < cands.length; i++) {
+        if (cands[i].rowKey < minRow) minRow = cands[i].rowKey;
+      }
+      var tol = Math.max(14, Math.min(c.h, 80) * 0.5);
+      var bestDx = 0;
+      for (i = 0; i < cands.length; i++) {
+        if (cands[i].rowKey > minRow + tol) continue;
+        var dx = Math.abs(cands[i].cx - ax);
+        if (!best || dx < bestDx) {
+          best = cands[i];
+          bestDx = dx;
+        }
+      }
+    } else {
+      for (i = 0; i < cands.length; i++) {
+        if (!best || cands[i].score < best.score) best = cands[i];
+      }
+    }
+    return best ? best.el : null;
+  }
+
+  function getDefaultFocus(scope, list) {
+    var prefs = (scope === document.body) ?
+      [".tv-tab.active", ".tv-card[data-nav='card']"] :
+      ["#btn-info-play", "#btn-find-archive", ".tv-ep-card.active", "#btn-focus-player", "#btn-close-player", "#btn-close-info"];
+    for (var i = 0; i < prefs.length; i++) {
+      var el = scope.querySelector(prefs[i]);
+      if (el && isFocusable(el)) return el;
+    }
+    return list[0] || null;
+  }
+
+  function moveFocus(dir) {
+    var scope = getFocusScope();
+    var list = getFocusables(scope);
+    if (!list.length) return;
+    var cur = getCurrentFocus();
+    if (!cur) {
+      focusElement(getDefaultFocus(scope, list));
+      return;
+    }
+    var vertical = (dir === "up" || dir === "down");
+    var c = rectOf(cur);
+    var ax = c.cx;
+    if (vertical && navAnchorX !== null && navLastTarget === cur) ax = navAnchorX;
+    var next = pickNext(cur, list, dir, ax, c);
+    if (!next) return;
+    if (vertical) {
+      navAnchorX = ax;
+      navLastTarget = next;
+    } else {
+      navAnchorX = null;
+      navLastTarget = null;
+    }
+    focusElement(next);
+  }
+
+  function scrollToElement(el) {
+    try {
+      if (el.scrollIntoViewIfNeeded) el.scrollIntoViewIfNeeded(false);
+    } catch (e) {}
+    if (document.querySelector(".tv-modal-backdrop.open")) {
+      if (!el.scrollIntoViewIfNeeded) {
+        try { el.scrollIntoView(false); } catch (e2) {}
+      }
+      return;
+    }
+    try {
+      var inTop = false;
+      var p = el.parentNode;
+      while (p && p !== document.body) {
+        if (p.id === "tv-header" || p.id === "tv-quick-search-bar" || p.id === "tv-filter-bar") {
+          inTop = true;
+          break;
+        }
+        p = p.parentNode;
+      }
+      if (inTop) {
+        window.scrollTo(0, 0);
+        return;
+      }
+      var r = el.getBoundingClientRect();
+      var vh = window.innerHeight || document.documentElement.clientHeight || 540;
+      if (r.bottom > vh - 24) window.scrollBy(0, r.bottom - vh + 24);
+      else if (r.top < 24) window.scrollBy(0, r.top - 24);
+    } catch (e3) {}
   }
 
   function focusElement(el) {
     if (!el) return;
     if (currentFocusedElem && currentFocusedElem !== el) {
-      currentFocusedElem.classList.remove("tv-focused");
+      try { currentFocusedElem.classList.remove("tv-focused"); } catch (e) {}
     }
     currentFocusedElem = el;
     el.classList.add("tv-focused");
-    try {
-      el.focus();
-    } catch (e) {}
+    try { el.focus(); } catch (e2) {}
+    rememberFocus(el);
+    scrollToElement(el);
+  }
 
-    // Instant TV scroll into viewport without heavy smooth-scrolling animation loop
-    try {
-      if (el.scrollIntoViewIfNeeded) {
-        el.scrollIntoViewIfNeeded(false);
-      } else if (el.scrollIntoView) {
-        el.scrollIntoView(false);
+  // Put focus back on "the same" control after a re-render replaced it
+  function restoreFocus(sig, allowFallback) {
+    var scope = getFocusScope();
+    var list = getFocusables(scope);
+    if (!list.length) return false;
+    var i;
+    if (sig) {
+      for (i = 0; i < list.length; i++) {
+        if (focusSignature(list[i], false) === sig) {
+          focusElement(list[i]);
+          return true;
+        }
       }
+      var loose = sig.replace(/\|data-id=[^|]*/, "");
+      for (i = 0; i < list.length; i++) {
+        if (focusSignature(list[i], true) === loose) {
+          focusElement(list[i]);
+          return true;
+        }
+      }
+    }
+    if (!allowFallback) return false;
+    if (lastFocusPoint) {
+      var bestEl = null;
+      var bestD = 0;
+      for (i = 0; i < list.length; i++) {
+        var r = rectOf(list[i]);
+        var d = Math.abs(r.cx - lastFocusPoint.x) + Math.abs(r.cy - lastFocusPoint.y) * 2;
+        if (!bestEl || d < bestD) {
+          bestEl = list[i];
+          bestD = d;
+        }
+      }
+      if (bestEl) {
+        focusElement(bestEl);
+        return true;
+      }
+    }
+    var def = getDefaultFocus(scope, list);
+    if (def) {
+      focusElement(def);
+      return true;
+    }
+    return false;
+  }
+
+  function afterRenderFocus() {
+    if (!lastFocusSig || getCurrentFocus()) return;
+    restoreFocus(lastFocusSig, !state.isLoading);
+  }
+
+  function renderWithFocus(impl) {
+    impl();
+    afterRenderFocus();
+  }
+
+  // Remember what had focus when a modal opened, and give it back on close
+  function rememberReturnFocus() {
+    returnFocusEl = getCurrentFocus();
+    returnFocusSig = returnFocusEl ? focusSignature(returnFocusEl, false) : lastFocusSig;
+  }
+
+  function restoreReturnFocus() {
+    var el = returnFocusEl;
+    var sig = returnFocusSig;
+    returnFocusEl = null;
+    returnFocusSig = "";
+    if (el && inDocument(el) && isFocusable(el)) {
+      focusElement(el);
+      return;
+    }
+    restoreFocus(sig, true);
+  }
+
+  // Activate (click) a control; works on old engines where div.click() is missing
+  function activateElement(el) {
+    if (!el) return;
+    try {
+      if (el.click) {
+        el.click();
+        return;
+      }
+      var evt = document.createEvent("MouseEvents");
+      evt.initEvent("click", true, true);
+      el.dispatchEvent(evt);
     } catch (e) {}
   }
 
-  function getEpGridColumns() {
-    var w = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 1280);
-    if (w <= 520) return 1;
-    if (w <= 850) return 2;
-    if (w <= 1200) return 3;
-    return 4;
-  }
-
-  function findNextFocusable(direction) {
-    var openModal = document.querySelector(".tv-modal-backdrop.open");
-    var cur = currentFocusedElem || document.activeElement;
-
-    // --- CASE 1: MODAL IS OPEN (Player or Info) ---
-    if (openModal) {
-      if (openModal.id === "tv-player-modal") {
-        var headerBtns = getVisibleElements(".tv-modal-header button, .tv-modal-actions button, #tv-player-quick-nav button", openModal);
-        var serverBtns = getVisibleElements("#tv-player-servers .tv-server-btn", openModal);
-        var seasonBtns = getVisibleElements("#tv-seasons-bar button", openModal);
-        var toolbarBtns = getVisibleElements("#tv-episodes-toolbar button, #tv-episodes-toolbar input", openModal);
-        var epCards = getVisibleElements("#tv-episodes-grid .tv-ep-card", openModal);
-        var extLinks = getVisibleElements("#tv-player-ext-bar a, #tv-player-ext-bar button", openModal);
-        var cols = getEpGridColumns();
-
-        // Check if cur is inside epCards (2D grid navigation)
-        var cardIdx = epCards.indexOf(cur);
-        if (cardIdx !== -1) {
-          if (direction === "left") {
-            return cardIdx > 0 ? epCards[cardIdx - 1] : epCards[0];
-          } else if (direction === "right") {
-            return cardIdx < epCards.length - 1 ? epCards[cardIdx + 1] : epCards[cardIdx];
-          } else if (direction === "up") {
-            if (cardIdx >= cols) {
-              return epCards[cardIdx - cols];
-            } else {
-              if (toolbarBtns.length) return toolbarBtns[0];
-              if (seasonBtns.length) return seasonBtns[0];
-              if (serverBtns.length) return serverBtns[0];
-              return headerBtns.length ? headerBtns[0] : cur;
-            }
-          } else if (direction === "down") {
-            if (cardIdx + cols < epCards.length) {
-              return epCards[cardIdx + cols];
-            } else if (extLinks.length) {
-              return extLinks[0];
-            }
-            return cur;
-          }
-        }
-
-        // Standard rows for player control bars
-        var rows = [];
-        if (headerBtns.length) rows.push(headerBtns);
-        if (serverBtns.length) rows.push(serverBtns);
-        if (seasonBtns.length) rows.push(seasonBtns);
-        if (toolbarBtns.length) rows.push(toolbarBtns);
-        if (epCards.length) rows.push(epCards.slice(0, Math.min(cols, epCards.length)));
-        if (extLinks.length) rows.push(extLinks);
-
-        var curRowIdx = -1;
-        var curColIdx = -1;
-        for (var r = 0; r < rows.length; r++) {
-          var cIdx = rows[r].indexOf(cur);
-          if (cIdx !== -1) {
-            curRowIdx = r;
-            curColIdx = cIdx;
-            break;
-          }
-        }
-
-        if (curRowIdx === -1) {
-          var activeCard = openModal.querySelector(".tv-ep-card.active");
-          if (activeCard) return activeCard;
-          if (epCards.length) return epCards[0];
-          if (seasonBtns.length) return seasonBtns[0];
-          if (serverBtns.length) return serverBtns[0];
-          return headerBtns.length ? headerBtns[0] : null;
-        }
-
-        if (direction === "left") {
-          return curColIdx > 0 ? rows[curRowIdx][curColIdx - 1] : rows[curRowIdx][0];
-        } else if (direction === "right") {
-          return curColIdx < rows[curRowIdx].length - 1 ? rows[curRowIdx][curColIdx + 1] : rows[curRowIdx][rows[curRowIdx].length - 1];
-        } else if (direction === "up") {
-          if (curRowIdx > 0) {
-            var targetRow = rows[curRowIdx - 1];
-            return targetRow[Math.min(curColIdx, targetRow.length - 1)];
-          }
-          return rows[curRowIdx][curColIdx];
-        } else if (direction === "down") {
-          if (curRowIdx < rows.length - 1) {
-            var targetRowDown = rows[curRowIdx + 1];
-            return targetRowDown[Math.min(curColIdx, targetRowDown.length - 1)];
-          }
-          return rows[curRowIdx][curColIdx];
-        }
-        return null;
-      }
-
-      var modalFocusables = getVisibleElements("button, a, input", openModal);
-      return findNextInArray(modalFocusables, cur, direction);
-    }
-
-    // --- CASE 2: MAIN SCREEN NAVIGATION ---
-    var tabs = getVisibleElements(".tv-tab", document.getElementById("tv-nav-tabs"));
-    var searchInput = document.getElementById("tv-search-input");
-    var searchClear = document.getElementById("btn-search-clear");
-    var quickTags = getVisibleElements(".tv-quick-tag", document.getElementById("tv-quick-search-bar"));
-    var filterChips = getVisibleElements(".tv-chip", document.getElementById("tv-filter-bar"));
-    var spotBtns = getVisibleElements("#tv-spotlight button");
-    var historyCards = getVisibleElements("#tv-history-section .tv-card, #btn-clear-history");
-    var gridCards = getVisibleElements(".tv-card[data-nav='card']", document.getElementById("tv-grid"));
-    var pagBtns = getVisibleElements("#tv-pagination button");
-
-    if (!cur) {
-      var activeTab = document.querySelector(".tv-tab.active");
-      return activeTab || (tabs.length ? tabs[0] : (gridCards.length ? gridCards[0] : null));
-    }
-
-    // Check if in Tabs
-    var tabIdx = tabs.indexOf(cur);
-    if (tabIdx !== -1) {
-      if (direction === "left") {
-        return tabIdx > 0 ? tabs[tabIdx - 1] : tabs[0];
-      }
-      if (direction === "right") {
-        if (tabIdx < tabs.length - 1) return tabs[tabIdx + 1];
-        return searchInput || tabs[tabIdx];
-      }
-      if (direction === "down") {
-        if (quickTags.length) return quickTags[0];
-        if (filterChips.length) return filterChips[0];
-        if (spotBtns.length) return spotBtns[0];
-        if (gridCards.length) return gridCards[0];
-      }
-      return tabs[tabIdx];
-    }
-
-    // Check if in Search
-    if (cur === searchInput || cur === searchClear) {
-      if (direction === "left") {
-        if (cur === searchClear && searchInput) return searchInput;
-        return tabs.length ? tabs[tabs.length - 1] : null;
-      }
-      if (direction === "right") {
-        if (cur === searchInput && searchClear) return searchClear;
-        return cur;
-      }
-      if (direction === "down") {
-        if (quickTags.length) return quickTags[0];
-        if (filterChips.length) return filterChips[0];
-        if (spotBtns.length) return spotBtns[0];
-        if (gridCards.length) return gridCards[0];
-      }
-      return cur;
-    }
-
-    // Check if in Quick Tags
-    var tagIdx = quickTags.indexOf(cur);
-    if (tagIdx !== -1) {
-      if (direction === "left") {
-        return tagIdx > 0 ? quickTags[tagIdx - 1] : quickTags[0];
-      }
-      if (direction === "right") {
-        return tagIdx < quickTags.length - 1 ? quickTags[tagIdx + 1] : quickTags[tagIdx];
-      }
-      if (direction === "up") {
-        var actTab = document.querySelector(".tv-tab.active");
-        return actTab || (tabs.length ? tabs[0] : null);
-      }
-      if (direction === "down") {
-        if (filterChips.length) return filterChips[0];
-        if (spotBtns.length) return spotBtns[0];
-        if (gridCards.length) return gridCards[0];
-      }
-      return cur;
-    }
-
-    // Check if in Filter Chips
-    var chipIdx = filterChips.indexOf(cur);
-    if (chipIdx !== -1) {
-      if (direction === "left") {
-        return chipIdx > 0 ? filterChips[chipIdx - 1] : filterChips[0];
-      }
-      if (direction === "right") {
-        return chipIdx < filterChips.length - 1 ? filterChips[chipIdx + 1] : filterChips[chipIdx];
-      }
-      if (direction === "up") {
-        if (quickTags.length) return quickTags[0];
-        return tabs.length ? tabs[0] : null;
-      }
-      if (direction === "down") {
-        if (spotBtns.length) return spotBtns[0];
-        if (historyCards.length) return historyCards[0];
-        if (gridCards.length) return gridCards[0];
-      }
-      return cur;
-    }
-
-    // Check if in Spotlight Buttons
-    var spotIdx = spotBtns.indexOf(cur);
-    if (spotIdx !== -1) {
-      if (direction === "left") {
-        return spotIdx > 0 ? spotBtns[spotIdx - 1] : spotBtns[0];
-      }
-      if (direction === "right") {
-        return spotIdx < spotBtns.length - 1 ? spotBtns[spotIdx + 1] : spotBtns[spotIdx];
-      }
-      if (direction === "up") {
-        if (filterChips.length) return filterChips[0];
-        if (quickTags.length) return quickTags[0];
-        return tabs.length ? tabs[0] : null;
-      }
-      if (direction === "down") {
-        if (historyCards.length) return historyCards[0];
-        if (gridCards.length) return gridCards[0];
-      }
-      return cur;
-    }
-
-    // Check if in History Cards
-    var histIdx = historyCards.indexOf(cur);
-    if (histIdx !== -1) {
-      if (direction === "left") {
-        return histIdx > 0 ? historyCards[histIdx - 1] : historyCards[0];
-      }
-      if (direction === "right") {
-        return histIdx < historyCards.length - 1 ? historyCards[histIdx + 1] : historyCards[histIdx];
-      }
-      if (direction === "up") {
-        if (spotBtns.length) return spotBtns[0];
-        if (filterChips.length) return filterChips[0];
-        return tabs.length ? tabs[0] : null;
-      }
-      if (direction === "down") {
-        if (gridCards.length) return gridCards[0];
-      }
-      return cur;
-    }
-
-    // Check if in Media Cards Grid
-    var cardIdx = gridCards.indexOf(cur);
-    if (cardIdx !== -1) {
-      var cols = getGridColumnCount();
-      if (direction === "left") {
-        return cardIdx > 0 ? gridCards[cardIdx - 1] : gridCards[0];
-      }
-      if (direction === "right") {
-        return cardIdx < gridCards.length - 1 ? gridCards[cardIdx + 1] : gridCards[cardIdx];
-      }
-      if (direction === "up") {
-        if (cardIdx >= cols) {
-          return gridCards[cardIdx - cols];
-        }
-        if (historyCards.length) return historyCards[0];
-        if (spotBtns.length) return spotBtns[0];
-        if (filterChips.length) return filterChips[0];
-        if (quickTags.length) return quickTags[0];
-        return tabs.length ? tabs[0] : null;
-      }
-      if (direction === "down") {
-        if (cardIdx + cols < gridCards.length) {
-          return gridCards[cardIdx + cols];
-        }
-        if (pagBtns.length) return pagBtns[pagBtns.length - 1];
-        return gridCards[cardIdx];
-      }
-      return cur;
-    }
-
-    // Check if in Pagination
-    var pagIdx = pagBtns.indexOf(cur);
-    if (pagIdx !== -1) {
-      if (direction === "left") {
-        return pagIdx > 0 ? pagBtns[pagIdx - 1] : pagBtns[0];
-      }
-      if (direction === "right") {
-        return pagIdx < pagBtns.length - 1 ? pagBtns[pagIdx + 1] : pagBtns[pagIdx];
-      }
-      if (direction === "up") {
-        if (gridCards.length) {
-          var lastRowStart = Math.floor((gridCards.length - 1) / getGridColumnCount()) * getGridColumnCount();
-          return gridCards[lastRowStart];
-        }
-        return null;
-      }
-      return cur;
-    }
-
-    // Fallback: fast scan
-    var allFocusable = getVisibleElements("button, [tabindex='0'], input, a, .tv-card, .tv-tab, .tv-chip");
-    return findNextInArray(allFocusable, cur, direction);
+  function isNavOrBackKey(k) {
+    return k === 38 || k === 40 || k === 27 || k === 4 || k === 461 ||
+      k === 10009 || k === 10008 || k === 10182 || k === 178 || k === 216;
   }
 
   // Key Down Remote Controller Handler
@@ -3190,17 +3222,33 @@ body.tv-hide-cursor *,
     var keyCode = e.keyCode || e.which;
     var activeTag = document.activeElement ? document.activeElement.tagName.toLowerCase() : "";
 
-    // Allow typing inside text input
+    // Typing inside a text/number field
     if (activeTag === "input") {
+      var inp = document.activeElement;
       if (keyCode === 13) {
-        // Enter in search input
-        state.searchQuery = document.getElementById("tv-search-input").value.trim();
-        state.currentPage = 1;
-        fetchMedia();
+        // Enter in the search box searches; other fields (episode jump) handle Enter themselves
+        if (inp && inp.id === "tv-search-input") {
+          var typed = inp.value.replace(/^\s+|\s+$/g, "");
+          if (typed || state.searchQuery) {
+            state.searchQuery = typed;
+            state.currentPage = 1;
+            fetchMedia();
+          }
+        }
         return;
       }
       if (keyCode === 37 || keyCode === 39) {
-        return; // Caret navigation
+        // Move the text caret first; leave the field with the D-pad once at the edge
+        var caretStays = false;
+        try {
+          if (inp.type === "text" || inp.type === "search") {
+            if (keyCode === 37 && inp.selectionStart > 0) caretStays = true;
+            if (keyCode === 39 && inp.selectionEnd < inp.value.length) caretStays = true;
+          }
+        } catch (caretErr) {}
+        if (caretStays) return;
+      } else if (!isNavOrBackKey(keyCode)) {
+        return; // normal typing: letters, digits, backspace...
       }
     }
 
@@ -3266,8 +3314,9 @@ body.tv-hide-cursor *,
 
     // Info Key (keyCode 73 for 'I' or 457 for TV remote Info key)
     if (keyCode === 73 || keyCode === 457) {
-      if (currentFocusedElem && currentFocusedElem.getAttribute("data-nav") === "card") {
-        var idx = parseInt(currentFocusedElem.getAttribute("data-index"), 10);
+      var infoFocus = getCurrentFocus();
+      if (infoFocus && infoFocus.getAttribute("data-nav") === "card") {
+        var idx = parseInt(infoFocus.getAttribute("data-index"), 10);
         if (state.items[idx]) {
           openInfoModal(state.items[idx]);
           return;
@@ -3277,33 +3326,21 @@ body.tv-hide-cursor *,
 
     switch (keyCode) {
       case 38: // UP
-        e.preventDefault();
-        var nextUp = findNextFocusable("up");
-        if (nextUp) focusElement(nextUp);
-        break;
-
       case 40: // DOWN
-        e.preventDefault();
-        var nextDown = findNextFocusable("down");
-        if (nextDown) focusElement(nextDown);
-        break;
-
       case 37: // LEFT
-        e.preventDefault();
-        var nextLeft = findNextFocusable("left");
-        if (nextLeft) focusElement(nextLeft);
-        break;
-
       case 39: // RIGHT
         e.preventDefault();
-        var nextRight = findNextFocusable("right");
-        if (nextRight) focusElement(nextRight);
+        var navNow = new Date().getTime();
+        if (navNow - lastNavTime < 60) break; // ignore key-repeat flood on slow TVs
+        lastNavTime = navNow;
+        moveFocus(keyCode === 38 ? "up" : (keyCode === 40 ? "down" : (keyCode === 37 ? "left" : "right")));
         break;
 
       case 13: // ENTER / OK
-        if (currentFocusedElem && currentFocusedElem.click) {
+        var okTarget = getCurrentFocus();
+        if (okTarget) {
           e.preventDefault();
-          currentFocusedElem.click();
+          activateElement(okTarget);
         }
         break;
 
@@ -3333,19 +3370,19 @@ body.tv-hide-cursor *,
       if (playerModal.classList.contains("cinema-mode")) {
         playerModal.classList.remove("cinema-mode");
         showToast("Restored player controls");
-        return;
+        return true;
       }
       // Close player and return directly to movie grid
       closePlayer();
       showToast("Returned to browsing");
-      return;
+      return true;
     }
 
     // 2. If info modal open, close it
     var infoModal = document.getElementById("tv-info-modal");
     if (infoModal && infoModal.classList.contains("open")) {
       closeInfoModal();
-      return;
+      return true;
     }
 
     // 3. If in search query, clear it
@@ -3356,7 +3393,7 @@ body.tv-hide-cursor *,
       state.currentPage = 1;
       fetchMedia();
       showToast("Cleared search");
-      return;
+      return true;
     }
 
     // 4. If in genre filter, clear it
@@ -3365,7 +3402,7 @@ body.tv-hide-cursor *,
       state.currentPage = 1;
       renderFilters();
       fetchMedia();
-      return;
+      return true;
     }
 
     // 5. If on page > 1, go back to page 1
@@ -3373,7 +3410,7 @@ body.tv-hide-cursor *,
       state.currentPage = 1;
       fetchMedia();
       showToast("Returned to Page 1");
-      return;
+      return true;
     }
 
     // 6. If not on home tab, return to home
@@ -3385,29 +3422,43 @@ body.tv-hide-cursor *,
       renderFilters();
       fetchMedia();
       showToast("Returned to Home");
-      return;
+      return true;
     }
 
     // 7. Otherwise warn user before exiting
     var now = new Date().getTime();
     if (now - lastBackPressTime < 3000) {
-      // Exit app safely
-      try {
-        if (window.tizen && window.tizen.application) {
-          window.tizen.application.getCurrentApplication().exit();
-        } else if (window.webOS && window.webOS.platformBack) {
-          window.webOS.platformBack();
-        } else {
-          window.history.go(-2);
-        }
-      } catch (e) {
-        window.history.back();
-      }
-    } else {
-      lastBackPressTime = now;
-      showToast("Press [BACK / EXIT] again to exit app");
+      exitApp();
+      return false;
     }
+    lastBackPressTime = now;
+    showToast("Press [BACK / EXIT] again to exit app");
+    return true;
   }
+
+  // Exit through whatever the host provides (Android wrapper, Tizen, webOS)
+  function exitApp() {
+    try {
+      if (window.AndroidTV && window.AndroidTV.exitApp) {
+        window.AndroidTV.exitApp();
+        return;
+      }
+      if (window.tizen && window.tizen.application) {
+        window.tizen.application.getCurrentApplication().exit();
+        return;
+      }
+      if (window.webOS && window.webOS.platformBack) {
+        window.webOS.platformBack();
+        return;
+      }
+      window.history.back();
+    } catch (e) {}
+  }
+
+  // Called by the Android wrapper when the remote BACK button is pressed
+  window.tvHandleBack = function () {
+    try { return handleBackKey(); } catch (e) { return false; }
+  };
 
   // --- Click & Event Delegation ---
   function setupEventDelegation() {
@@ -3529,6 +3580,23 @@ body.tv-hide-cursor *,
           return;
         }
 
+        // No-link panel: search the Internet Archive for the same title
+        if (target.id === "btn-find-archive") {
+          var findTitle = state.currentPlaying ? state.currentPlaying.title : "";
+          closePlayer();
+          state.currentTab = "archive";
+          state.currentCategory = "trending";
+          state.currentGenre = "";
+          state.searchQuery = findTitle;
+          state.currentPage = 1;
+          var findInput = document.getElementById("tv-search-input");
+          if (findInput) findInput.value = findTitle;
+          renderTabs();
+          renderFilters();
+          fetchMedia();
+          return;
+        }
+
         // Close Player Modal
         if (target.id === "btn-close-player" || target.id === "tv-player-modal") {
           if (target.id === "btn-close-player" || e.target === target) {
@@ -3619,7 +3687,7 @@ body.tv-hide-cursor *,
         if (target.id === "tv-hdr-jump-ep") {
           var epDrawer = document.getElementById("tv-player-episodes");
           if (epDrawer) {
-            epDrawer.scrollIntoView({ behavior: "smooth", block: "start" });
+            epDrawer.scrollIntoView(true);
             var targetFocus = epDrawer.querySelector(".tv-ep-card.active") || epDrawer.querySelector(".tv-ep-card") || epDrawer.querySelector(".tv-season-btn.active") || epDrawer.querySelector("button");
             if (targetFocus) focusElement(targetFocus);
           }
@@ -3650,13 +3718,17 @@ body.tv-hide-cursor *,
     });
 
     // Hover / Focus tracking
-    document.addEventListener("focusin", function (e) {
-      if (e.target && e.target !== currentFocusedElem) {
-        if (currentFocusedElem) currentFocusedElem.classList.remove("tv-focused");
-        currentFocusedElem = e.target;
-        currentFocusedElem.classList.add("tv-focused");
+    function onAnyFocus(e) {
+      var t = e.target;
+      if (t && t !== document && t !== document.body && t.classList && t !== currentFocusedElem) {
+        if (currentFocusedElem && currentFocusedElem.classList) currentFocusedElem.classList.remove("tv-focused");
+        currentFocusedElem = t;
+        t.classList.add("tv-focused");
+        rememberFocus(t);
       }
-    });
+    }
+    document.addEventListener("focusin", onAnyFocus);
+    document.addEventListener("focus", onAnyFocus, true);
 
     var searchClearBtn = document.getElementById("btn-search-clear");
     if (searchClearBtn) {
